@@ -836,6 +836,7 @@ class Agent:
     self.prompt_tokens = 0
     self._turn_count = 0
     self._last_compact_turn = -COMPACT_COOLDOWN_TURNS
+    self._recent_calls: list[str] = []
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
     # when the context window has less room beside the prompt.
@@ -955,6 +956,19 @@ class Agent:
           result += (
               f" Your reply hit the {self.max_output}-token output limit; write"
               " large files in parts."
+          )
+        fp = (
+            f"{call['name']}:"
+            f"{json.dumps(args, sort_keys=True) if isinstance(args, dict) else str(args)[:200]}"
+        )
+        self._recent_calls.append(fp)
+        if len(self._recent_calls) > 8:
+          self._recent_calls = self._recent_calls[-8:]
+        if self._recent_calls.count(fp) >= 3:
+          result += (
+              "\n[STALL DETECTED: You repeated this exact tool call 3+ times."
+              " Do NOT repeat it again — switch strategy, inspect a different"
+              " file/error, or write a minimal diagnostic script in /tmp.]"
           )
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}

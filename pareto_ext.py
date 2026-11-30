@@ -81,6 +81,24 @@ defects = []
 checked = 0
 EXCEL_ERR_RE = re.compile(r"#(REF!|DIV/0!|VALUE!|NAME\?|N/A|NUM!)")
 PLACEHOLDER_RE = re.compile(r"\b(TODO|TBD|FIXME|NaN)\b|\[INSERT\b", re.I)
+CSV_BAD_CELL_RE = re.compile(r"^(nan|inf|-inf|infinity|todo|tbd|fixme)$", re.I)
+SUSPECT_ZIP_PREFIXES = {"output", "submission", "staging", "tmp", "work", "files"}
+
+def check_csv_text(label, raw):
+    try:
+        rows = list(csv.reader(io.StringIO(raw)))
+        if len(rows) < 2:
+            defects.append(f"{label}: CSV has fewer than 2 rows ({len(rows)})")
+            return
+        bad_cells = 0
+        for row in rows[1:2000]:
+            for cell in row:
+                if CSV_BAD_CELL_RE.match(cell.strip()):
+                    bad_cells += 1
+        if bad_cells > 0:
+            defects.append(f"{label}: CSV contains {bad_cells} NaN/inf/TODO/TBD cell(s)")
+    except Exception as exc:
+        defects.append(f"{label}: CSV parse error ({exc})")
 
 def check_xlsx_bytes(label, data):
     try:
@@ -153,6 +171,12 @@ for p in seen_files[:40]:
                 if not infos:
                     defects.append(f"{p}: zip archive has 0 members")
                     continue
+                top_dirs = {info.filename.split("/", 1)[0] for info in infos if "/" in info.filename and not info.filename.startswith("__MACOSX/")}
+                has_root_files = any("/" not in info.filename for info in infos if not info.is_dir())
+                if not has_root_files and len(top_dirs) == 1:
+                    only_dir = next(iter(top_dirs))
+                    if only_dir.lower() in SUSPECT_ZIP_PREFIXES:
+                        defects.append(f"{p}: all members are nested inside wrapper folder {only_dir + '/'!r} — verify flat zip paths are expected")
                 for info in infos:
                     if "__MACOSX/" in info.filename or info.filename.endswith(".DS_Store"):
                         defects.append(f"{p}: contains OS junk member {info.filename!r}")
@@ -166,6 +190,8 @@ for p in seen_files[:40]:
                             defects.append(f"{p}:{info.filename}: invalid JSON ({exc})")
                         if PLACEHOLDER_RE.search(raw):
                             defects.append(f"{p}:{info.filename}: contains TODO/TBD/FIXME/NaN placeholder")
+                    elif info.filename.lower().endswith(".csv") and info.file_size < 5_000_000:
+                        check_csv_text(f"{p}:{info.filename}", zf.read(info.filename).decode("utf-8", errors="replace"))
                     elif info.filename.lower().endswith(".xlsx") and info.file_size < 10_000_000:
                         check_xlsx_bytes(f"{p}:{info.filename}", zf.read(info.filename))
                     elif info.filename.lower().endswith(".docx") and info.file_size < 10_000_000:
@@ -184,13 +210,7 @@ for p in seen_files[:40]:
         except Exception as exc:
             defects.append(f"{p}: invalid JSON ({exc})")
     elif ext == ".csv" and sz < 5_000_000:
-        try:
-            with p.open("r", encoding="utf-8", errors="replace", newline="") as f:
-                rows = list(csv.reader(f))
-            if len(rows) < 2:
-                defects.append(f"{p}: CSV has fewer than 2 rows ({len(rows)})")
-        except Exception as exc:
-            defects.append(f"{p}: CSV parse error ({exc})")
+        check_csv_text(str(p), p.read_text(encoding="utf-8", errors="replace"))
     elif ext == ".xlsx" and sz < 10_000_000:
         check_xlsx_bytes(str(p), p.read_bytes())
     elif ext == ".docx" and sz < 10_000_000:
@@ -203,6 +223,8 @@ for p in seen_files[:40]:
             hdr = f.read(5)
         if hdr != b"%PDF-":
             defects.append(f"{p}: invalid PDF header ({hdr!r})")
+        elif sz < 400:
+            defects.append(f"{p}: PDF is suspiciously small ({sz} bytes)")
     elif ext == ".ifc":
         try:
             import ifcopenshell
