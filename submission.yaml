@@ -1,0 +1,12 @@
+name: pareto-eng-harness
+model_api: google-cloud/gemini-4-neon
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  COMPACT_AT_TOKENS: "80000"
+  MAX_VERIFY_ROUNDS: "1"
+  MIN_VERIFY_SEC: "420"
+  TOOL_RESULT_CHARS: "12000"
+  KEEP_RECENT_RESULTS: "6"
