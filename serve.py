@@ -446,17 +446,20 @@ def drop_thinking(
     The modified `message` dictionary.
   """
   if isinstance(message.get("thinking_blocks"), list):
-    message["thinking_blocks"] = [
-        b for b in message["thinking_blocks"] if unless(b)
-    ]
+    kept = [b for b in message["thinking_blocks"] if unless(b)]
+    if kept:
+      message["thinking_blocks"] = kept
+    else:
+      message.pop("thinking_blocks", None)
   fields = message.get("provider_specific_fields")
   if isinstance(fields, dict) and isinstance(
       fields.get("thinking_blocks"), list
   ):
-    message["provider_specific_fields"] = {
-        **fields,
-        "thinking_blocks": [b for b in fields["thinking_blocks"] if unless(b)],
-    }
+    kept_f = [b for b in fields["thinking_blocks"] if unless(b)]
+    new_fields = {k: v for k, v in fields.items() if k != "thinking_blocks"}
+    if kept_f:
+      new_fields["thinking_blocks"] = kept_f
+    message["provider_specific_fields"] = new_fields
   return message
 
 
@@ -812,12 +815,14 @@ class Agent:
       *,
       read_only: bool = False,
       update_final: bool = True,
+      max_turns: int | None = None,
       system_override: str | None = None,
       user_override: str | None = None,
   ):
     self.session = session
     self.read_only = read_only
     self.update_final = update_final
+    self.max_turns = max_turns
     if read_only:
       self.tools = [
           t for t in TOOLS if t["function"]["name"] in ("bash", "read_file")
@@ -888,7 +893,11 @@ class Agent:
     """Runs the tool-calling loop on the current `self.messages` history."""
     # head: the text of an answer cut off at the output limit
     nudges, head = 0, ""
+    loop_turns = 0
     while True:
+      if self.max_turns is not None and loop_turns >= self.max_turns:
+        return await self.finish("Review turn budget reached.")
+      loop_turns += 1
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up.")
@@ -1015,6 +1024,12 @@ class Agent:
       await self.session.log(
           f"MCP server {server.name}: {len(server.tools)} tools"
       )
+    if self.read_only:
+      self.mcp = {
+          name: pair
+          for name, pair in self.mcp.items()
+          if not pareto_ext.is_mutating_mcp_tool(name, pair[1])
+      }
     if not self.mcp:
       return ""
     functions = [
@@ -1346,13 +1361,12 @@ class Agent:
     Returns:
       Estimated number of tokens in `self.messages`.
     """
-    return (
-        sum(
-            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
-            for m in self.messages
-        )
-        // 4
+    msg_chars = sum(
+        len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
+        for m in self.messages
     )
+    tool_chars = len(json.dumps(self.tools)) if self.tools else 0
+    return (msg_chars + tool_chars) // 4
 
   async def stream(
       self,
@@ -1731,11 +1745,21 @@ class Agent:
     cuts, size = [], max(
         self.estimate_prompt_tokens(), self.prompt_tokens if force else 0
     )
-    for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
+    eligible = (
+        results
+        if force or KEEP_RECENT_RESULTS <= 0
+        else results[:-KEEP_RECENT_RESULTS]
+    )
+    min_cut_chars = 600 if force else 2000
+    for n, m in eligible:
       if force and self.context_window and size <= self.compact_at():
         break
-      if len(m["content"]) > 600 and id(m) not in unread:
-        size -= (len(m["content"]) - 500) // 4
+      if (
+          isinstance(m.get("content"), str)
+          and len(m["content"]) > min_cut_chars
+          and id(m) not in unread
+      ):
+        size -= (len(m["content"]) - 560) // 4
         m["content"] = (
             m["content"][:250]
             + "\n[... removed to save context; run the tool again if needed"
@@ -1747,11 +1771,7 @@ class Agent:
       self._last_compact_turn = self._turn_count
       await self.session.log(f"context: cut {len(cuts)} old tool results")
       self.prompt_tokens = self.estimate_prompt_tokens()
-      if (
-          not force
-          or not self.context_window
-          or self.prompt_tokens <= self.compact_at()
-      ):
+      if self.prompt_tokens <= self.compact_at():
         return True
     cut = len(self.messages) - 6
     # the kept turns must not start with tool results whose call was replaced by
@@ -1759,6 +1779,7 @@ class Agent:
     while cut > 3 and self.messages[cut]["role"] == "tool":
       cut -= 1
     if cut < 10:  # too few turns to be worth a notes call
+      self._last_compact_turn = self._turn_count
       return bool(cuts)
     try:
       notes = await self.stream(
@@ -1767,18 +1788,21 @@ class Agent:
           self.finish_margin,
       )
     except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
+      self._last_compact_turn = self._turn_count
       await self.session.log(
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
       )
       return bool(cuts)
     await self.report(notes)
     if notes.finish is None:
+      self._last_compact_turn = self._turn_count
       await self.session.log(
           "context: the notes were cut short, so the turns are kept"
       )
       return bool(cuts)
     text = visible(notes.text)
     if not text:
+      self._last_compact_turn = self._turn_count
       await self.session.log(
           "context: the notes came back empty, so the turns are kept"
       )
@@ -1858,20 +1882,69 @@ async def solve(session: taskbridge.Session) -> str:
   # 2. Primary Worker pass (full MCP + streaming + compaction)
   worker = Agent(session, user_override=enriched_user)
   summary = await worker.run()
+  best_summary = summary
 
-  # 3. Independent Fresh-Context Adversarial Verifier + Surgical Fix Rounds
-  for v_round in range(1, pareto_ext.MAX_VERIFY_ROUNDS + 1):
-    left = session.time_left()
-    if left is not None and left < pareto_ext.MIN_VERIFY_SEC:
+  async def _dispatch_fix(defect_report: str, label: str) -> None:
+    nonlocal summary, best_summary
+    if worker.messages and worker.messages[-1]["role"] == "user":
+      worker.messages.append({
+          "role": "assistant",
+          "content": summary or "(deliverables ready for review)",
+      })
+    worker.messages.append({
+        "role": "user",
+        "content": (
+            f"An independent check inspected your deliverables and reported"
+            f" these concrete defects ({label}):\n\n"
+            f"{defect_report}\n\n"
+            "Fix every valid defect directly on disk, re-verify in Python, and"
+            " reply with your updated complete deliverable summary."
+        ),
+    })
+    saved_before_fix = best_summary
+    worker.update_final = False
+    try:
+      updated = (await worker.continue_loop()).strip()
+    finally:
+      worker.update_final = True
+    if updated and len(updated) >= max(40, len(saved_before_fix) // 4):
+      summary = updated
+      best_summary = updated
+      session.final_message = best_summary
+    else:
+      session.final_message = best_summary
+
+  # 3. Zero-Token Deterministic Deliverable Preflight (catches format/zip/py/ifc defects at $0 LLM cost)
+  preflight_defects = await pareto_ext.preflight_deliverables(session)
+  if preflight_defects:
+    left_pf = session.time_left()
+    if left_pf is None or left_pf >= pareto_ext.MIN_FIX_SEC:
       await session.log(
-          f"pareto: skipping verify round {v_round} ({int(left)}s left)"
+          f"pareto: preflight caught {len(preflight_defects)} mechanical defect(s); dispatching $0-verifier fix"
+      )
+      report = "\n".join(f"{i+1}. {d}" for i, d in enumerate(preflight_defects))
+      await _dispatch_fix(report, "Zero-Token Mechanical Preflight")
+      await pareto_ext.preflight_deliverables(session)
+
+  # 4. Independent Fresh-Context Adversarial Verifier + Surgical Fix Rounds
+  for v_round in range(1, pareto_ext.MAX_VERIFY_ROUNDS + 1):
+    if worker._turn_count < pareto_ext.MIN_VERIFY_WORKER_TURNS:
+      await session.log(
+          f"pareto: skipping LLM verifier (short task: {worker._turn_count} turns)"
+      )
+      break
+    left = session.time_left()
+    needed = pareto_ext.MIN_VERIFY_SEC + pareto_ext.MIN_FIX_SEC
+    if left is not None and left < needed:
+      await session.log(
+          f"pareto: skipping verify round {v_round} ({int(left)}s left < {needed}s budget)"
       )
       break
     await session.log(f"pareto: starting independent verify round {v_round}")
     verify_prompt = (
         f"TASK PROMPT:\n{session.instruction}\n\n"
         f"{disc_note}\n\n"
-        f"ENGINEER'S DELIVERABLE SUMMARY:\n{summary}\n\n"
+        f"ENGINEER'S DELIVERABLE SUMMARY:\n{best_summary}\n\n"
         "Inspect every deliverable on disk and recompute key values in Python."
         " Reply PASS if everything is verified, or a numbered defect list."
     )
@@ -1879,16 +1952,24 @@ async def solve(session: taskbridge.Session) -> str:
         session,
         read_only=True,
         update_final=False,
+        max_turns=pareto_ext.VERIFIER_MAX_TURNS,
         system_override=pareto_ext.VERIFIER_SYSTEM,
         user_override=verify_prompt,
     )
     saved_final = session.final_message
+    session.final_message = ""
     try:
       verdict = (await verifier.run()).strip()
     finally:
       session.final_message = saved_final
-    if pareto_ext.is_pass_verdict(verdict):
+    status = pareto_ext.classify_verdict(verdict)
+    if status == "PASS":
       await session.log(f"pareto: verifier PASSED on round {v_round}")
+      break
+    if status == "INCONCLUSIVE":
+      await session.log(
+          f"pareto: verifier INCONCLUSIVE on round {v_round}; keeping current deliverables"
+      )
       break
     left_after = session.time_left()
     if left_after is not None and left_after < pareto_ext.MIN_FIX_SEC:
@@ -1900,24 +1981,9 @@ async def solve(session: taskbridge.Session) -> str:
     await session.log(
         f"pareto: verifier found issues on round {v_round}; dispatching fix"
     )
-    if worker.messages and worker.messages[-1]["role"] == "user":
-      worker.messages.append({
-          "role": "assistant",
-          "content": summary or "(deliverables ready for review)",
-      })
-    worker.messages.append({
-        "role": "user",
-        "content": (
-            f"An independent senior reviewer inspected your deliverables and"
-            f" reported these concrete defects (Verify Round {v_round}):\n\n"
-            f"{verdict}\n\n"
-            "Fix every valid defect directly on disk, re-verify in Python, and"
-            " reply with your updated concise deliverable summary."
-        ),
-    })
-    summary = await worker.continue_loop()
+    await _dispatch_fix(verdict, f"Verify Round {v_round}")
 
-  return summary
+  return best_summary
 
 
 if __name__ == "__main__":

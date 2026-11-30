@@ -2,14 +2,17 @@
 # Licensed under the Apache License, Version 2.0.
 """Pareto-frontier extensions for Physical-Engineering's Last Exam (PLE).
 
-Adds three high-leverage, low-cost engineering layers on top of the MCP-enabled
-streaming harness:
-  1. Zero-token workspace reconnaissance (runs once in bash before Turn 1).
+Adds four high-leverage, cost-disciplined engineering layers on top of the
+MCP-enabled streaming harness:
+  1. Zero-token POSIX workspace reconnaissance (libs + extensions first,
+     followed by workspace trees) before Turn 1.
   2. Word-boundary discipline classification (Structural / Civil / Electrical /
      Mechanical) with compact, domain-specific verification checklists.
-  3. Fresh-context read-only adversarial verifier (enforced read-only tools &
-     read-only MCP filter) + up to 2 surgical fix rounds when sufficient task
-     time remains.
+  3. Zero-token deterministic deliverable preflight (zip/py/ifc/json/csv/xlsx
+     integrity checks with PYTHONDONTWRITEBYTECODE=1) before any LLM review.
+  4. Fresh-context read-only adversarial verifier (strict read-only MCP
+     allowlist, turn cap, PASS/DEFECTS/INCONCLUSIVE parsing, and preserved
+     worker summary across surgical fix rounds).
 """
 
 from __future__ import annotations
@@ -20,31 +23,31 @@ import re
 
 import taskbridge
 
-MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "2"))
-MIN_VERIFY_SEC = int(os.environ.get("MIN_VERIFY_SEC", "660"))
+MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "1"))
+MIN_VERIFY_SEC = int(os.environ.get("MIN_VERIFY_SEC", "300"))
 MIN_FIX_SEC = int(os.environ.get("MIN_FIX_SEC", "240"))
+MIN_VERIFY_WORKER_TURNS = int(os.environ.get("MIN_VERIFY_WORKER_TURNS", "4"))
+VERIFIER_MAX_TURNS = int(os.environ.get("VERIFIER_MAX_TURNS", "8"))
 
-MUTATING_MCP_RE = re.compile(
-    r"(^|[_\-.])(create|write|edit|update|delete|remove|set|put|post|send|"
-    r"add|insert|append|modify|save|patch|drop|clear|reset|move|rename|"
-    r"copy|upload|submit|apply|exec|run)($|[_\-.])",
-    re.I,
-)
+READONLY_MCP_VERBS = frozenset({
+    "read", "get", "list", "search", "find", "fetch", "describe", "inspect",
+    "show", "count", "view", "check", "stat", "status", "info", "schema",
+    "lookup", "ping", "health", "cat", "head", "tail", "ls", "dir", "tree",
+})
+
+MUTATING_MCP_VERBS = frozenset({
+    "create", "write", "edit", "update", "delete", "remove", "set", "put",
+    "post", "send", "add", "insert", "append", "modify", "save", "patch",
+    "drop", "clear", "reset", "move", "rename", "copy", "upload", "submit",
+    "apply", "exec", "execute", "run", "query", "sql", "commit", "merge",
+    "publish", "reply", "assign", "schedule", "book", "cancel", "close",
+    "export", "import", "render", "mkdir", "rm", "mv", "cp", "chmod",
+})
 
 RECON_CMD = r"""
-echo "=== WORKDIR FILE TREE (top 80) ==="
-find . -maxdepth 4 -not -path '*/.*' -printf '%P (%s bytes)\n' 2>/dev/null | sort | head -n 80
-for d in /filesystem /app/files /app/output; do
-  if [ -d "$d" ] && [ "$(pwd)" != "$d" ]; then
-    echo "=== $d TREE (top 60) ==="
-    find "$d" -maxdepth 4 -not -path '*/.*' -printf '%p (%s bytes)\n' 2>/dev/null | sort | head -n 60
-  fi
-done
-echo "=== EXTENSION SUMMARY ==="
-find . -maxdepth 4 -type f -not -path '*/.*' | awk -F/ '{f=$NF; if (index(f,".")) {sub(/.*\./,"",f); print f}}' | sort | uniq -c | sort -rn | head -n 15
 echo "=== PYTHON ENGINEERING LIBS ==="
-python3 -c "
-libs = ['numpy','scipy','pandas','openpyxl','pypdf','pymupdf','fitz','ifcopenshell','ezdxf','shapely','sympy','matplotlib','reportlab']
+PYTHONDONTWRITEBYTECODE=1 python3 -c "
+libs = ['numpy','scipy','pandas','openpyxl','pypdf','pymupdf','fitz','ifcopenshell','ezdxf','shapely','sympy','matplotlib','reportlab','PIL']
 avail = []
 for m in libs:
     try:
@@ -54,6 +57,105 @@ for m in libs:
         pass
 print('available:', ', '.join(avail))
 " 2>/dev/null || true
+echo "=== EXTENSION SUMMARY ==="
+find . -maxdepth 4 -type f ! -path '*/.*' 2>/dev/null | awk -F/ '{f=$NF; if (index(f,".")) {sub(/.*\./,"",f); print f}}' | sort | uniq -c | sort -rn | head -n 15
+echo "=== WORKDIR FILE TREE (top 60) ==="
+find . -maxdepth 4 ! -path '*/.*' 2>/dev/null | sort | head -n 60
+PWD_CUR="$(pwd)"
+for d in /filesystem /app/files /app/output; do
+  case "$PWD_CUR" in
+    "$d"|"$d"/*) continue ;;
+  esac
+  if [ -d "$d" ]; then
+    echo "=== $d TREE (top 40) ==="
+    find "$d" -maxdepth 4 ! -path '*/.*' 2>/dev/null | sort | head -n 40
+  fi
+done
+"""
+
+PREFLIGHT_CMD = r"""
+PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+import ast, csv, json, os, pathlib, re, zipfile
+
+defects = []
+checked = 0
+roots = [pathlib.Path("output"), pathlib.Path("submission")]
+seen_files = []
+for r in roots:
+    if r.is_dir():
+        for p in sorted(r.rglob("*")):
+            if p.is_file() and not any(part.startswith(".") or part == "__pycache__" for part in p.parts):
+                seen_files.append(p)
+
+for p in seen_files[:40]:
+    checked += 1
+    sz = p.stat().st_size
+    if sz == 0:
+        defects.append(f"{p}: file is 0 bytes (empty deliverable)")
+        continue
+    ext = p.suffix.lower()
+    if ext == ".zip":
+        try:
+            with zipfile.ZipFile(p, "r") as zf:
+                infos = zf.infolist()
+                if not infos:
+                    defects.append(f"{p}: zip archive has 0 members")
+                    continue
+                for info in infos:
+                    if "__MACOSX/" in info.filename or info.filename.endswith(".DS_Store"):
+                        defects.append(f"{p}: contains OS junk member {info.filename!r}")
+                    elif not info.is_dir() and info.file_size == 0:
+                        defects.append(f"{p}: member {info.filename!r} is 0 bytes")
+                    elif info.filename.lower().endswith(".json") and info.file_size < 5_000_000:
+                        raw = zf.read(info.filename).decode("utf-8", errors="replace")
+                        try:
+                            json.loads(raw)
+                        except Exception as exc:
+                            defects.append(f"{p}:{info.filename}: invalid JSON ({exc})")
+                        if re.search(r"\b(TODO|TBD|FIXME|NaN)\b", raw):
+                            defects.append(f"{p}:{info.filename}: contains TODO/TBD/FIXME/NaN placeholder")
+        except Exception as exc:
+            defects.append(f"{p}: corrupt zip archive ({exc})")
+    elif ext == ".py":
+        try:
+            ast.parse(p.read_text(encoding="utf-8", errors="replace"), filename=str(p))
+        except SyntaxError as exc:
+            defects.append(f"{p}: Python syntax error at line {exc.lineno}: {exc.msg}")
+    elif ext == ".json" and sz < 5_000_000:
+        raw = p.read_text(encoding="utf-8", errors="replace")
+        try:
+            json.loads(raw)
+        except Exception as exc:
+            defects.append(f"{p}: invalid JSON ({exc})")
+    elif ext == ".csv" and sz < 5_000_000:
+        try:
+            with p.open("r", encoding="utf-8", errors="replace", newline="") as f:
+                rows = list(csv.reader(f))
+            if len(rows) < 2:
+                defects.append(f"{p}: CSV has fewer than 2 rows ({len(rows)})")
+        except Exception as exc:
+            defects.append(f"{p}: CSV parse error ({exc})")
+    elif ext in (".xlsx", ".docx", ".pptx"):
+        if not zipfile.is_zipfile(p):
+            defects.append(f"{p}: corrupt OOXML archive (not a valid zip)")
+    elif ext == ".pdf":
+        with p.open("rb") as f:
+            hdr = f.read(5)
+        if hdr != b"%PDF-":
+            defects.append(f"{p}: invalid PDF header ({hdr!r})")
+    elif ext == ".ifc":
+        try:
+            import ifcopenshell
+            m = ifcopenshell.open(str(p))
+            if len(list(m)) == 0:
+                defects.append(f"{p}: IFC model contains 0 entities")
+        except ImportError:
+            pass
+        except Exception as exc:
+            defects.append(f"{p}: ifcopenshell failed to open IFC ({exc})")
+
+print(json.dumps({"checked": checked, "defects": defects[:20]}))
+PY
 """
 
 DISCIPLINE_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -127,13 +229,30 @@ DISCIPLINE_GUIDANCE: dict[str, str] = {
 }
 
 
+def _tokenize_tool_name(name: str) -> list[str]:
+  """Splits snake_case, kebab-case, dotted, and camelCase tool names."""
+  # Drop server prefix if present (server__tool -> tool)
+  base = name.split("__", 1)[-1]
+  s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", base)
+  return [tok for tok in re.split(r"[^a-zA-Z0-9]+", s.lower()) if tok]
+
+
 def is_mutating_mcp_tool(name: str, spec: dict) -> bool:
+  """Strict read-only allowlist for verifier MCP access.
+
+  Destructive hint always wins. Otherwise, a tool is allowed only if it has
+  no mutating verbs AND either `readOnlyHint is True` or an explicit read-only
+  verb token. Unknown/ambiguous tools fail CLOSED (treated as mutating).
+  """
   ann = spec.get("annotations") or {}
-  if ann.get("readOnlyHint") is True:
-    return False
   if ann.get("destructiveHint") is True:
     return True
-  return bool(MUTATING_MCP_RE.search(name))
+  tokens = set(_tokenize_tool_name(name))
+  if tokens & MUTATING_MCP_VERBS:
+    return True
+  if ann.get("readOnlyHint") is True:
+    return False
+  return not bool(tokens & READONLY_MCP_VERBS)
 
 
 def classify_discipline(instruction: str, recon_output: str) -> str:
@@ -150,22 +269,33 @@ def classify_discipline(instruction: str, recon_output: str) -> str:
   return best_disc if best_score >= 2 else "general"
 
 
-def is_pass_verdict(verdict: str) -> bool:
+def classify_verdict(verdict: str) -> str:
+  """Classifies verifier output into PASS, DEFECTS, or INCONCLUSIVE."""
   lines = [ln.strip() for ln in verdict.splitlines() if ln.strip()]
   if not lines:
-    return True  # empty verifier reply should not trigger bogus fix round
-  if len(lines) == 1 and re.fullmatch(r"PASS[.!]?", lines[0], re.I):
-    return True
-  if lines[0].lower().startswith("time is almost up"):
-    return True
-  return False
+    return "INCONCLUSIVE"
+  first_clean = re.sub(r"^[*#`\s]+|[*#`\s]+$", "", lines[0])
+  if first_clean.lower().startswith("time is almost up"):
+    return "INCONCLUSIVE"
+  has_numbered_defects = any(re.match(r"^\s*1[\.\)]\s+\S", ln) for ln in lines)
+  if re.match(r"^PASS(?:\b|[.!\-—:])", first_clean, re.I) and not has_numbered_defects:
+    return "PASS"
+  return "DEFECTS"
+
+
+def is_pass_verdict(verdict: str) -> bool:
+  return classify_verdict(verdict) == "PASS"
 
 
 async def recon_workspace(session: taskbridge.Session) -> tuple[str, str]:
   """Runs one fast, zero-token bash inventory of the task container."""
   try:
     res = await session.exec(RECON_CMD, timeout_sec=30)
-    out = (res.get("output") or "")[:2400]
+    raw = res.get("output") or ""
+    if len(raw) > 2400:
+      out = raw[:2360] + "\n[... recon truncated; list subdirs if needed ...]"
+    else:
+      out = raw
   except (taskbridge.Cancelled, asyncio.CancelledError):
     raise
   except Exception as exc:  # pylint: disable=broad-except
@@ -175,26 +305,48 @@ async def recon_workspace(session: taskbridge.Session) -> tuple[str, str]:
   return disc, out
 
 
+async def preflight_deliverables(session: taskbridge.Session) -> list[str]:
+  """Runs a zero-token mechanical integrity check on output/ and submission/."""
+  import json as _json
+  try:
+    res = await session.exec(PREFLIGHT_CMD, timeout_sec=30)
+    raw = (res.get("output") or "").strip().splitlines()
+    if not raw:
+      return []
+    data = _json.loads(raw[-1])
+    defects = list(data.get("defects") or [])
+    await session.log(
+        f"pareto: preflight checked={data.get('checked', 0)} defects={len(defects)}"
+    )
+    return defects
+  except (taskbridge.Cancelled, asyncio.CancelledError):
+    raise
+  except Exception as exc:  # pylint: disable=broad-except
+    await session.log(f"pareto: preflight skipped ({exc})")
+    return []
+
+
 WORKER_ADDENDUM = """
 PARETO ENGINEERING PROTOCOL (follow strictly to maximize accuracy and minimize wasted tokens):
 1. Start from the automatic Workspace Recon below — do NOT waste turns re-listing the same directories.
 2. When enterprise MCP servers are present (`mail`, `openproject_mcp`, `wiki_js_mcp`, `nextcloud_mcp`, `mysql`, `calendar_v2`, `freecad_mcp`), check them EARLY for RFIs, addenda, latest revisions, and project constraints before locking calculations.
 3. First plan EVERY required deliverable (exact file path, format, units, and constraints) mentally — NEVER write unrequested scratch files into the workspace (use /tmp for any temporary scripts/files).
-4. Write a complete, valid first version of every required deliverable (`output/submission.zip`, `output/solution.py`, `submission/model.ifc`, memos, or spreadsheets) early, then verify and refine it in place so a timeout never scores 0.
+4. Write a complete, valid first version of every requested deliverable early, then verify and refine it in place so a timeout never scores 0.
 5. Compute ALL numbers, tables, unit conversions, and 3D/IFC geometry checks in Python scripts — NEVER do multi-step arithmetic in prose. For multi-sheet PNG/PDF drawings, crop/zoom dense schedules and section callouts with Python (PIL/PyMuPDF) rather than guessing small text; for IFC4 scripts, verify placement units (metres vs millimetres) and `ifcopenshell.validate(..., express_rules=True)`.
 6. Batch independent shell inspections into single bash commands; write large outputs to /tmp and inspect only relevant slices.
-7. Before finishing, verify every deliverable file (and every member inside `.zip`, or headless execution of `.py`, or schema validation of `.ifc`) exists at the exact requested path, parses cleanly, and satisfies every requirement. In your final message, concisely summarize all requested engineering conclusions, numbers with units, dispositions, and deliverable/MCP actions completed.
+7. Before finishing, verify every deliverable exists at the exact requested path, parses cleanly, and satisfies every requirement. In your final message, concisely summarize all requested engineering conclusions, numbers with units, dispositions, and deliverable/MCP actions completed.
 """
 
 VERIFIER_SYSTEM = """You are an independent, adversarial senior engineering reviewer checking another engineer's deliverables in a Linux container with no internet access (workdir: {workdir}).
 {mcp}
 RULES:
-- Do NOT create, edit, or modify ANY files inside {workdir}. Run Python checks only via `python3 - <<'EOF'` or temporary scripts in `/tmp`.
+- Do NOT create, edit, or modify ANY files inside {workdir}. Always run Python with `PYTHONDONTWRITEBYTECODE=1` via `python3 - <<'EOF'` or temporary scripts in `/tmp` (never run a script that writes into {workdir}).
 - Open EVERY deliverable requested by the task prompt (under `output/`, `submission/`, or workspace root).
-  * If a `.zip` archive (e.g., `output/submission.zip`) is requested, inspect its exact member list with `zipfile.ZipFile` to confirm zero missing files, zero accidental extra parent-folder prefixes, non-empty sizes, and clean parsing of every inner JSON/CSV/XLSX/IFC/PDF with zero NaN/TODO/placeholders.
-  * If a `.py` generator (e.g., `output/solution.py`) is requested, check syntax (`py_compile`) and verify its generated output/IFC meets schema (`ifcopenshell.validate` with `express_rules=True`) and clash/code constraints.
-  * If a `.ifc` file (e.g., `submission/model.ifc`) is requested, open it with `ifcopenshell`, verify non-zero entities, `express_rules=True` validity, and key spatial/setback/clearance constraints.
+  * If a `.zip` archive is requested, inspect its exact member list with `zipfile.ZipFile` to confirm zero missing files, zero accidental extra parent-folder prefixes, non-empty sizes, and clean parsing of every inner file with zero NaN/TODO/placeholders.
+  * If a `.py` generator is requested, check syntax via `ast.parse` and verify its generated output/IFC meets schema (`ifcopenshell.validate` with `express_rules=True`) and clash/code constraints using `/tmp` only.
+  * If a `.ifc` file is requested, open it with `ifcopenshell`, verify non-zero entities, `express_rules=True` validity, and key spatial/setback/clearance constraints.
 - Verify: (1) exact file path and format, (2) every single requirement/sub-question in the prompt is answered (including required MCP actions if applicable), (3) key quantitative values recomputed independently in Python (check units, formulas, and boundary conditions), (4) any generated IFC/JSON/CSV/XLSX/PDF/DOCX parses cleanly with zero corruption or clashes.
+- Be fast and surgical (finish within a few turns).
 - If EVERY requirement holds with zero material defects, reply with the single word PASS and nothing else.
 - Otherwise, reply with a concise numbered list of concrete, actionable defects (exact file path, what is wrong, and the exact evidence/recomputed value needed to fix it).
 """

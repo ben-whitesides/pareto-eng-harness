@@ -5,9 +5,10 @@ install: >-
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
-  COMPACT_AT_TOKENS: "80000"
+  COMPACT_AT_TOKENS: "130000"
+  COMPACT_COOLDOWN_TURNS: "8"
   MAX_VERIFY_ROUNDS: "1"
-  MIN_VERIFY_SEC: "420"
+  MIN_VERIFY_SEC: "300"
+  MIN_FIX_SEC: "240"
   TOOL_RESULT_CHARS: "12000"
   KEEP_RECENT_RESULTS: "6"
-  COMPACT_COOLDOWN_TURNS: "8"
