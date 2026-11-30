@@ -68,6 +68,9 @@ DIRECT_MCP_CHARS = 40_000
 # functions one request may offer (OpenAI's limit), the built-in four included
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = int(os.environ.get("KEEP_RECENT_RESULTS", "6"))
+# Minimum turns between soft compactions so the KV prompt cache stays warm
+# instead of busting on every turn near COMPACT_AT_TOKENS (force=True bypasses).
+COMPACT_COOLDOWN_TURNS = int(os.environ.get("COMPACT_COOLDOWN_TURNS", "8"))
 FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
@@ -826,6 +829,8 @@ class Agent:
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
+    self._turn_count = 0
+    self._last_compact_turn = -COMPACT_COOLDOWN_TURNS
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
     # when the context window has less room beside the prompt.
@@ -948,7 +953,11 @@ class Agent:
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
-      if self.prompt_tokens > self.compact_at():
+      self._turn_count += 1
+      if self.prompt_tokens > self.compact_at() and (
+          self._turn_count - self._last_compact_turn >= COMPACT_COOLDOWN_TURNS
+          or self.prompt_tokens > int(self.compact_at() * 1.35)
+      ):
         await self.compact()
 
   async def finish(self, why: str) -> str:
@@ -1726,14 +1735,16 @@ class Agent:
       if force and self.context_window and size <= self.compact_at():
         break
       if len(m["content"]) > 600 and id(m) not in unread:
-        size -= (len(m["content"]) - 400) // 4
+        size -= (len(m["content"]) - 500) // 4
         m["content"] = (
-            m["content"][:400]
+            m["content"][:250]
             + "\n[... removed to save context; run the tool again if needed"
-            " ...]"
+            " ...]\n"
+            + m["content"][-250:]
         )
         cuts.append(n)
     if cuts:
+      self._last_compact_turn = self._turn_count
       await self.session.log(f"context: cut {len(cuts)} old tool results")
       self.prompt_tokens = self.estimate_prompt_tokens()
       if (
@@ -1786,6 +1797,7 @@ class Agent:
         }]
         + self.messages[cut:]
     )
+    self._last_compact_turn = self._turn_count
     await self.session.log(f"context: replaced {cut - 2} messages with notes")
     self.prompt_tokens = self.estimate_prompt_tokens()
     return True

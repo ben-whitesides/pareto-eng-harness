@@ -83,7 +83,9 @@ DISCIPLINE_KEYWORDS: dict[str, tuple[str, ...]] = {
         "permission to operate", "division 26", "medium voltage", "mv",
         "lv", "cable", "switchgear", "busway", "device takeoff", "witness test",
         "substation", "grounding", "ups", "generator", "commissioning",
-        "solar array", "system operations center",
+        "solar array", "system operations center", "lighting", "receptacle",
+        "fire alarm", "circuit", "disconnect", "power distribution",
+        "low voltage", "branch circuit", "light fixture",
     ),
     "mechanical": (
         "hvac", "chilled water", "cooling tower", "piping", "ductwork",
