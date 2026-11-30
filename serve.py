@@ -1938,7 +1938,10 @@ async def solve(session: taskbridge.Session) -> str:
       )
       report = "\n".join(f"{i+1}. {d}" for i, d in enumerate(preflight_defects))
       await _dispatch_fix(report, "Zero-Token Mechanical Preflight")
-      await pareto_ext.preflight_deliverables(session)
+      remaining_pf = await pareto_ext.preflight_deliverables(session)
+      await session.log(
+          f"pareto: post-fix preflight remaining_defects={len(remaining_pf)}"
+      )
 
   # 4. Independent Fresh-Context Adversarial Verifier + Surgical Fix Rounds
   for v_round in range(1, pareto_ext.MAX_VERIFY_ROUNDS + 1):

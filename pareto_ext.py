@@ -42,6 +42,9 @@ MUTATING_MCP_VERBS = frozenset({
     "apply", "exec", "execute", "run", "query", "sql", "commit", "merge",
     "publish", "reply", "assign", "schedule", "book", "cancel", "close",
     "export", "import", "render", "mkdir", "rm", "mv", "cp", "chmod",
+    "replace", "overwrite", "truncate", "purge", "flush", "sync", "trigger",
+    "invoke", "eval", "build", "install", "uninstall", "start", "stop",
+    "restart", "kill", "lock", "unlock", "approve", "reject",
 })
 
 RECON_CMD = r"""
@@ -209,6 +212,8 @@ for p in seen_files[:40]:
             json.loads(raw)
         except Exception as exc:
             defects.append(f"{p}: invalid JSON ({exc})")
+        if PLACEHOLDER_RE.search(raw):
+            defects.append(f"{p}: contains TODO/TBD/FIXME/NaN placeholder")
     elif ext == ".csv" and sz < 5_000_000:
         check_csv_text(str(p), p.read_text(encoding="utf-8", errors="replace"))
     elif ext == ".xlsx" and sz < 10_000_000:
@@ -323,18 +328,19 @@ def is_mutating_mcp_tool(name: str, spec: dict) -> bool:
   """Strict read-only allowlist for verifier MCP access.
 
   Destructive hint always wins. Otherwise, a tool is allowed only if it has
-  no mutating verbs AND either `readOnlyHint is True` or an explicit read-only
-  verb token. Unknown/ambiguous tools fail CLOSED (treated as mutating).
+  ZERO mutating verb tokens AND either `readOnlyHint is True` or its leading
+  action token is in `READONLY_MCP_VERBS`. Unknown/ambiguous tools fail CLOSED.
   """
   ann = spec.get("annotations") or {}
   if ann.get("destructiveHint") is True:
     return True
-  tokens = set(_tokenize_tool_name(name))
+  tok_list = _tokenize_tool_name(name)
+  tokens = set(tok_list)
   if tokens & MUTATING_MCP_VERBS:
     return True
   if ann.get("readOnlyHint") is True:
     return False
-  return not bool(tokens & READONLY_MCP_VERBS)
+  return not (tok_list and tok_list[0] in READONLY_MCP_VERBS)
 
 
 def classify_discipline(instruction: str, recon_output: str) -> str:
@@ -359,8 +365,18 @@ def classify_verdict(verdict: str) -> str:
   first_clean = re.sub(r"^[*#`\s]+|[*#`\s]+$", "", lines[0])
   if first_clean.lower().startswith("time is almost up"):
     return "INCONCLUSIVE"
-  has_numbered_defects = any(re.match(r"^\s*1[\.\)]\s+\S", ln) for ln in lines)
-  if re.match(r"^PASS(?:\b|[.!\-—:])", first_clean, re.I) and not has_numbered_defects:
+  rest = "\n".join(lines[1:])
+  has_defect_body = bool(
+      re.search(
+          r"(^\s*(?:1[\.\)]|[-*•]\s+\S)|\b(?:defect|missing|error|corrupt|fail(?:ed|s)?|incorrect|wrong|however|but\s+found)\b)",
+          rest,
+          re.I | re.M,
+      )
+  )
+  if (
+      re.match(r"^PASS(?:ED)?(?:\b|[.!\-—:])", first_clean, re.I)
+      and not has_defect_body
+  ):
     return "PASS"
   return "DEFECTS"
 
