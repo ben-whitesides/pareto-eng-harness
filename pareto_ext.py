@@ -75,10 +75,62 @@ done
 
 PREFLIGHT_CMD = r"""
 PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
-import ast, csv, json, os, pathlib, re, zipfile
+import ast, csv, io, json, os, pathlib, re, xml.etree.ElementTree as ET, zipfile
 
 defects = []
 checked = 0
+EXCEL_ERR_RE = re.compile(r"#(REF!|DIV/0!|VALUE!|NAME\?|N/A|NUM!)")
+PLACEHOLDER_RE = re.compile(r"\b(TODO|TBD|FIXME|NaN)\b|\[INSERT\b", re.I)
+
+def check_xlsx_bytes(label, data):
+    try:
+        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+            sheets = [n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")]
+            if not sheets:
+                defects.append(f"{label}: workbook has no worksheets")
+                return
+            uncached_f = 0
+            err_hits = set()
+            for sh in sheets[:15]:
+                root = ET.fromstring(zf.read(sh))
+                for c in root.iter():
+                    if c.tag.endswith("}c") or c.tag == "c":
+                        has_f = False
+                        has_v = False
+                        for ch in c:
+                            if ch.tag.endswith("}f") or ch.tag == "f":
+                                has_f = True
+                            elif ch.tag.endswith("}v") or ch.tag == "v":
+                                txt = (ch.text or "").strip()
+                                if txt:
+                                    has_v = True
+                                    m = EXCEL_ERR_RE.search(txt)
+                                    if m:
+                                        err_hits.add(m.group(0))
+                        if has_f and not has_v:
+                            uncached_f += 1
+            if err_hits:
+                defects.append(f"{label}: Excel formula errors found: {sorted(err_hits)}")
+            if uncached_f > 0:
+                defects.append(f"{label}: {uncached_f} formula cell(s) have no cached value (recalculate via LibreOffice or write computed values so data_only=True readers do not get None)")
+    except Exception as exc:
+        defects.append(f"{label}: corrupt xlsx workbook ({exc})")
+
+def check_docx_bytes(label, data):
+    try:
+        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+            if "word/document.xml" not in zf.namelist():
+                defects.append(f"{label}: corrupt docx (missing word/document.xml)")
+                return
+            root = ET.fromstring(zf.read("word/document.xml"))
+            body = " ".join((t.text or "") for t in root.iter() if t.tag.endswith("}t") or t.tag == "t").strip()
+            if len(body) < 40:
+                defects.append(f"{label}: docx body text is empty or stub ({len(body)} chars)")
+            elif PLACEHOLDER_RE.search(body):
+                defects.append(f"{label}: docx contains TODO/TBD/FIXME/[INSERT/NaN placeholder")
+    except Exception as exc:
+        defects.append(f"{label}: corrupt docx document ({exc})")
+
 roots = [pathlib.Path("output"), pathlib.Path("submission")]
 seen_files = []
 for r in roots:
@@ -112,8 +164,12 @@ for p in seen_files[:40]:
                             json.loads(raw)
                         except Exception as exc:
                             defects.append(f"{p}:{info.filename}: invalid JSON ({exc})")
-                        if re.search(r"\b(TODO|TBD|FIXME|NaN)\b", raw):
+                        if PLACEHOLDER_RE.search(raw):
                             defects.append(f"{p}:{info.filename}: contains TODO/TBD/FIXME/NaN placeholder")
+                    elif info.filename.lower().endswith(".xlsx") and info.file_size < 10_000_000:
+                        check_xlsx_bytes(f"{p}:{info.filename}", zf.read(info.filename))
+                    elif info.filename.lower().endswith(".docx") and info.file_size < 10_000_000:
+                        check_docx_bytes(f"{p}:{info.filename}", zf.read(info.filename))
         except Exception as exc:
             defects.append(f"{p}: corrupt zip archive ({exc})")
     elif ext == ".py":
@@ -135,7 +191,11 @@ for p in seen_files[:40]:
                 defects.append(f"{p}: CSV has fewer than 2 rows ({len(rows)})")
         except Exception as exc:
             defects.append(f"{p}: CSV parse error ({exc})")
-    elif ext in (".xlsx", ".docx", ".pptx"):
+    elif ext == ".xlsx" and sz < 10_000_000:
+        check_xlsx_bytes(str(p), p.read_bytes())
+    elif ext == ".docx" and sz < 10_000_000:
+        check_docx_bytes(str(p), p.read_bytes())
+    elif ext == ".pptx":
         if not zipfile.is_zipfile(p):
             defects.append(f"{p}: corrupt OOXML archive (not a valid zip)")
     elif ext == ".pdf":
@@ -329,9 +389,9 @@ async def preflight_deliverables(session: taskbridge.Session) -> list[str]:
 WORKER_ADDENDUM = """
 PARETO ENGINEERING PROTOCOL (follow strictly to maximize accuracy and minimize wasted tokens):
 1. Start from the automatic Workspace Recon below — do NOT waste turns re-listing the same directories.
-2. When enterprise MCP servers are present (`mail`, `openproject_mcp`, `wiki_js_mcp`, `nextcloud_mcp`, `mysql`, `calendar_v2`, `freecad_mcp`), check them EARLY for RFIs, addenda, latest revisions, and project constraints before locking calculations.
+2. Check dates, revision letters, addenda, and enterprise MCP servers (`mail`, `openproject_mcp`, `wiki_js_mcp`, `nextcloud_mcp`, `mysql`, `calendar_v2`, `freecad_mcp`) EARLY to identify the governing/latest revision and any cutoff date before locking calculations — never use superseded numbers.
 3. First plan EVERY required deliverable (exact file path, format, units, and constraints) mentally — NEVER write unrequested scratch files into the workspace (use /tmp for any temporary scripts/files).
-4. Write a complete, valid first version of every requested deliverable early, then verify and refine it in place so a timeout never scores 0.
+4. Write a complete, valid first version of every requested deliverable early, then verify and refine it in place so a timeout never scores 0. For `.xlsx` workbooks, ensure every formula cell has a cached value (recalculate via LibreOffice or write computed values) and zero `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/`#N/A` errors.
 5. Compute ALL numbers, tables, unit conversions, and 3D/IFC geometry checks in Python scripts — NEVER do multi-step arithmetic in prose. For multi-sheet PNG/PDF drawings, crop/zoom dense schedules and section callouts with Python (PIL/PyMuPDF) rather than guessing small text; for IFC4 scripts, verify placement units (metres vs millimetres) and `ifcopenshell.validate(..., express_rules=True)`.
 6. Batch independent shell inspections into single bash commands; write large outputs to /tmp and inspect only relevant slices.
 7. Before finishing, verify every deliverable exists at the exact requested path, parses cleanly, and satisfies every requirement. In your final message, concisely summarize all requested engineering conclusions, numbers with units, dispositions, and deliverable/MCP actions completed.
