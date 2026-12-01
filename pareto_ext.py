@@ -250,7 +250,7 @@ DISCIPLINE_KEYWORDS: dict[str, tuple[str, ...]] = {
         "seismic", "shear wall", "moment frame", "asce 7", "aci 318", "aisc",
         "beam", "column", "rebar", "deflection", "drift", "diaphragm",
         "wind load", "gravity load", "structural", "connection check",
-        "roof deck", "metal deck", "eor", "engineer of record", "wind",
+        "roof deck", "metal deck", "engineer of record", "wind",
         "shear", "steel", "concrete slab", "truss", "girder", "joist",
         "structural drawing", "structural engineer",
     ),
@@ -258,33 +258,29 @@ DISCIPLINE_KEYWORDS: dict[str, tuple[str, ...]] = {
         "geotechnical", "soil", "boring", "footing", "settlement", "bearing",
         "grading", "drainage", "stormwater", "culvert", "retaining wall",
         "excavation", "construction sequencing", "civil", "site layout",
-        "foundation", "landscape", "site model", "compaction", "fill",
-        "shoring", "spillway", "earthwork", "estimate", "takeoff",
-        "frame extension", "subgrade", "slope", "hydrology", "pavement",
-        "wetland", "parcel", "greenfield", "site engineer", "setback",
-        "street tree", "planting", "resubmittal",
+        "foundation", "landscape", "compaction", "fill",
+        "shoring", "spillway", "earthwork", "cost estimate",
+        "subgrade", "slope", "hydrology", "pavement",
+        "wetland", "parcel", "site engineer", "setback",
     ),
     "electrical": (
         "nec", "ampacity", "voltage drop", "short circuit", "breaker",
         "transformer", "panelboard", "feeder", "conduit", "load calculation",
         "energization", "one-line", "electrical", "kilowatt", "kva",
-        "solar", "pv", "inverter", "interconnection", "backfeed", "pto",
-        "permission to operate", "division 26", "medium voltage", "mv",
-        "lv", "cable", "switchgear", "busway", "device takeoff", "witness test",
+        "solar", "pv", "inverter", "interconnection", "backfeed",
+        "medium voltage", "mv", "lv", "cable", "switchgear", "busway",
         "substation", "grounding", "ups", "generator", "commissioning",
-        "solar array", "system operations center", "lighting", "receptacle",
-        "fire alarm", "circuit", "disconnect", "power distribution",
-        "low voltage", "branch circuit", "light fixture",
+        "lighting", "receptacle", "fire alarm", "circuit", "disconnect",
+        "power distribution", "low voltage", "branch circuit", "light fixture",
     ),
     "mechanical": (
         "hvac", "chilled water", "cooling tower", "piping", "ductwork",
         "sprinkler", "ashrae", "mep", "clash", "heat transfer",
-        "pump", "pressure drop", "storage tank", "fire test", "mechanical",
+        "pump", "pressure drop", "storage tank", "mechanical",
         "heat rejection", "cooling water", "flush", "cfd", "les", "mesh",
-        "fire", "thermal", "chiller", "ahu", "crah", "airflow", "ventilation",
-        "plumbing", "condenser", "life cycle cost", "routing", "e119",
-        "furnace", "fire resistance", "thermocouple", "plume", "large eddy",
-        "fds", "cell size",
+        "fire", "thermal", "chiller", "ahu", "airflow", "ventilation",
+        "plumbing", "condenser", "routing", "furnace", "fire resistance",
+        "thermocouple", "large eddy", "fds",
     ),
 }
 
@@ -345,16 +341,20 @@ def is_mutating_mcp_tool(name: str, spec: dict) -> bool:
 
 def classify_discipline(instruction: str, recon_output: str) -> str:
   text = re.sub(r"[_\-/]+", " ", (instruction + "\n" + recon_output).lower())
-  best_disc, best_score = "general", 0
+  scores: list[tuple[int, str]] = []
   for disc, kws in DISCIPLINE_KEYWORDS.items():
     sc = sum(
         (2 if " " in kw else 1)
         for kw in kws
         if re.search(rf"\b{re.escape(kw)}\b", text)
     )
-    if sc > best_score:
-      best_disc, best_score = disc, sc
-  return best_disc if best_score >= 2 else "general"
+    scores.append((sc, disc))
+  scores.sort(reverse=True)
+  best_score, best_disc = scores[0]
+  second_score = scores[1][0] if len(scores) > 1 else 0
+  # Require a clear margin over the runner-up so multi-discipline tasks never
+  # receive a mismatched single-discipline checklist.
+  return best_disc if (best_score >= 2 and best_score >= second_score + 2) else "general"
 
 
 def classify_verdict(verdict: str) -> str:
@@ -363,21 +363,24 @@ def classify_verdict(verdict: str) -> str:
   if not lines:
     return "INCONCLUSIVE"
   first_clean = re.sub(r"^[*#`\s]+|[*#`\s]+$", "", lines[0])
-  if first_clean.lower().startswith("time is almost up"):
-    return "INCONCLUSIVE"
-  rest = "\n".join(lines[1:])
-  has_defect_body = bool(
-      re.search(
-          r"(^\s*(?:1[\.\)]|[-*•]\s+\S)|\b(?:defect|missing|error|corrupt|fail(?:ed|s)?|incorrect|wrong|however|but\s+found)\b)",
-          rest,
-          re.I | re.M,
-      )
-  )
+  first_low = first_clean.lower()
   if (
-      re.match(r"^PASS(?:ED)?(?:\b|[.!\-—:])", first_clean, re.I)
-      and not has_defect_body
+      first_low.startswith("time is almost up")
+      or first_low.startswith("review turn budget reached")
+      or re.match(r"^INCONCLUSIVE(?:\b|[.!\-—:])", first_clean, re.I)
   ):
-    return "PASS"
+    return "INCONCLUSIVE"
+  defect_re = re.compile(
+      r"(^\s*(?:1[\.\)]|[-*•]\s+\S)|\b(?:defect|missing|error|corrupt|fail(?:ed|s)?|incorrect|wrong|however|but\s+found)\b)",
+      re.I | re.M,
+  )
+  # Check both remainder of first line after PASS and all subsequent lines
+  m_pass = re.match(r"^PASS(?:ED)?(?:\b|[.!\-—:])(.*)$", first_clean, re.I)
+  if m_pass:
+    tail_first = m_pass.group(1).strip()
+    rest = "\n".join(lines[1:])
+    if not defect_re.search(tail_first) and not defect_re.search(rest):
+      return "PASS"
   return "DEFECTS"
 
 
@@ -427,10 +430,10 @@ async def preflight_deliverables(session: taskbridge.Session) -> list[str]:
 WORKER_ADDENDUM = """
 PARETO ENGINEERING PROTOCOL (follow strictly to maximize accuracy and minimize wasted tokens):
 1. Start from the automatic Workspace Recon below — do NOT waste turns re-listing the same directories.
-2. Check dates, revision letters, addenda, and enterprise MCP servers (`mail`, `openproject_mcp`, `wiki_js_mcp`, `nextcloud_mcp`, `mysql`, `calendar_v2`, `freecad_mcp`) EARLY to identify the governing/latest revision and any cutoff date before locking calculations — never use superseded numbers.
+2. Check dates, revision letters, addenda, and any connected MCP servers (email, issue trackers, wikis, file servers, databases, CAD) EARLY to identify the governing/latest revision and any cutoff date before locking calculations — never use superseded numbers.
 3. First plan EVERY required deliverable (exact file path, format, units, and constraints) mentally — NEVER write unrequested scratch files into the workspace (use /tmp for any temporary scripts/files).
-4. Write a complete, valid first version of every requested deliverable early, then verify and refine it in place so a timeout never scores 0. For `.xlsx` workbooks, ensure every formula cell has a cached value (recalculate via LibreOffice or write computed values) and zero `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/`#N/A` errors.
-5. Compute ALL numbers, tables, unit conversions, and 3D/IFC geometry checks in Python scripts — NEVER do multi-step arithmetic in prose. For multi-sheet PNG/PDF drawings, crop/zoom dense schedules and section callouts with Python (PIL/PyMuPDF) rather than guessing small text; for IFC4 scripts, verify placement units (metres vs millimetres) and `ifcopenshell.validate(..., express_rules=True)`.
+4. Write a complete, valid first version of every requested deliverable early, then verify and refine it in place so a timeout never scores 0. For spreadsheets, ensure every formula cell has a cached numeric value and zero formula errors.
+5. Compute ALL numbers, tables, unit conversions, and 3D geometry checks in Python scripts — NEVER do multi-step arithmetic in prose. For PNG/JPG drawing sheets or diagrams, call `inspect_image(path, question)` (cropping dense schedules/callouts to `/tmp/crop.png` with PIL first when fine text is small) instead of guessing from filenames.
 6. Batch independent shell inspections into single bash commands; write large outputs to /tmp and inspect only relevant slices.
 7. Before finishing, verify every deliverable exists at the exact requested path, parses cleanly, and satisfies every requirement. In your final message, concisely summarize all requested engineering conclusions, numbers with units, dispositions, and deliverable/MCP actions completed.
 """

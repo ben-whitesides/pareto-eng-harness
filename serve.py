@@ -31,6 +31,7 @@ for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import posixpath
@@ -215,6 +216,21 @@ TOOLS = [
         "Read a text file from the task container.",
         ["path"],
         path={"type": "string"},
+    ),
+    tool(
+        "inspect_image",
+        "Visually inspect a PNG/JPEG/WEBP drawing sheet, diagram, or cropped"
+        " region (/tmp/crop.png) using vision and return extracted text,"
+        " dimensions, labels, or answers without bloating context.",
+        ["path", "question"],
+        path={"type": "string"},
+        question={
+            "type": "string",
+            "description": (
+                "Specific engineering question, schedule, or dimensions to read"
+                " from the image."
+            ),
+        },
     ),
     tool(
         "write_file",
@@ -831,7 +847,9 @@ class Agent:
     self.max_turns = max_turns
     if read_only:
       self.tools = [
-          t for t in TOOLS if t["function"]["name"] in ("bash", "read_file")
+          t
+          for t in TOOLS
+          if t["function"]["name"] in ("bash", "read_file", "inspect_image")
       ]
     else:
       self.tools = list(TOOLS)
@@ -1593,7 +1611,7 @@ class Agent:
     Returns:
       The tool output or error string.
     """
-    await self.session.log(f"{name} {json.dumps(args)[:400]}")
+    await self.session.log(f"{name} args_bytes={len(json.dumps(args))}")
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
@@ -1612,6 +1630,7 @@ class Agent:
       handler = {
           "bash": self.bash,
           "read_file": self.read_file,
+          "inspect_image": self.inspect_image,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
       }.get(name)
@@ -1670,6 +1689,67 @@ class Agent:
         f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
     )
 
+  async def inspect_image(self, path: str, question: str) -> str:
+    """Inspects an image file via a fresh-context multimodal model call."""
+    resolved = self.path(path)
+    data = await self.session.read_file(resolved)
+    if not data:
+      return f"error: {path} is empty"
+    if len(data) > 8 * 1024 * 1024:
+      return (
+          f"error: {path} is {len(data)} bytes (>8 MiB); crop or resize it"
+          " into /tmp with PIL in bash before calling inspect_image"
+      )
+    ext = posixpath.splitext(resolved)[1].lower()
+    mime = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }.get(ext)
+    if not mime:
+      return f"error: unsupported image extension {ext!r} (use png/jpg/webp)"
+    b64 = base64.b64encode(data).decode("ascii")
+    msgs = [
+        {
+            "role": "system",
+            "content": (
+                "You are a precision engineering drawing reader. Extract exact"
+                " numbers, coordinates, units, labels, and schedule entries"
+                " verbatim from the image. If any text is too small to read"
+                " with certainty, state which region needs a higher-res crop."
+            ),
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": question},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime};base64,{b64}"},
+                },
+            ],
+        },
+    ]
+    try:
+      resp = await asyncio.wait_for(
+          client.chat.completions.create(
+              model=MODEL,
+              messages=msgs,
+              **{self.token_limit: min(self.max_output, 2048)},
+          ),
+          timeout=90,
+      )
+    except (openai.OpenAIError, asyncio.TimeoutError) as exc:
+      return f"error: inspect_image call failed ({str(exc)[:200]})"
+    if getattr(resp, "usage", None):
+      r = Reply()
+      r.usage = resp.usage
+      await self.report(r)
+    choice = resp.choices[0] if getattr(resp, "choices", None) else None
+    text = visible((choice.message.content or "") if choice else "")
+    return text or "(no visual output returned)"
+
   async def read_file(self, path: str) -> str:
     """Reads a UTF-8 text file from `path` in the task container.
 
@@ -1720,11 +1800,19 @@ class Agent:
       Confirmation string or an error message if `old_text` is missing or
       ambiguous.
     """
+    if not old_text:
+      return "error: old_text must be non-empty"
     raw = await self.session.read_file(self.path(path))
     if b"\0" in raw[:8192]:
       return f"error: {path} appears to be a binary file; edit it with python3 in bash"
-    text = raw.decode("utf-8", "replace")
-    count = text.count(old_text) if old_text else 0
+    try:
+      text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+      return (
+          f"error: {path} is not valid UTF-8 (e.g. Latin-1/Windows-1252);"
+          " edit it with python3 in bash to preserve non-UTF-8 bytes"
+      )
+    count = text.count(old_text)
     if count == 0:
       hint = ""
       anchor = next((ln.strip() for ln in old_text.splitlines() if len(ln.strip()) >= 8), "")
@@ -1818,7 +1906,6 @@ class Agent:
     while cut > 3 and self.messages[cut]["role"] == "tool":
       cut -= 1
     if cut < 10:  # too few turns to be worth a notes call
-      self._last_compact_turn = self._turn_count
       return bool(cuts)
     try:
       notes = await self.stream(
@@ -1833,7 +1920,7 @@ class Agent:
       )
       return bool(cuts)
     await self.report(notes)
-    if notes.finish is None:
+    if notes.finish is None or notes.finish == "length":
       self._last_compact_turn = self._turn_count
       await self.session.log(
           "context: the notes were cut short, so the turns are kept"
@@ -1846,8 +1933,6 @@ class Agent:
           "context: the notes came back empty, so the turns are kept"
       )
       return bool(cuts)
-    if notes.finish == "length":
-      text += "\n[the notes were cut off at the output limit]"
     self.messages = (
         self.messages[:2]
         + [{
@@ -1997,6 +2082,10 @@ async def solve(session: taskbridge.Session) -> str:
         max_turns=pareto_ext.VERIFIER_MAX_TURNS,
         system_override=pareto_ext.VERIFIER_SYSTEM,
         user_override=verify_prompt,
+    )
+    # Reserve repair budget so the verifier cannot starve the fix round.
+    verifier.finish_margin = max(
+        verifier.finish_margin, pareto_ext.MIN_FIX_SEC + 30
     )
     saved_final = session.final_message
     session.final_message = ""

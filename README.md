@@ -9,8 +9,8 @@ Built on the official PLE WebSocket protocol (`taskbridge.py`) and streaming Ope
 ```mermaid
 flowchart TD
     A["Task Start (PLE serve WebSocket)"] --> B["1. Zero-Token POSIX Recon\n(Python libs + extension summary FIRST, then workspace trees)"]
-    B --> C["2. Word-Boundary Discipline Router\n(29/29 = 100% dev-set domain accuracy)"]
-    C --> D["3. Cache-Stable Worker Loop\n(COMPACT=130k, COOLDOWN=8, DIRECT_MCP=20k,\nAppend-Only Stall Breaker, Governing-Revision Mandate)"]
+    B --> C["2. Word-Boundary Discipline Router\n(Structural / Civil / Electrical / Mechanical)"]
+    C --> D["3. Cache-Stable Worker Loop + Multimodal Vision\n(inspect_image tool, COMPACT=130k, COOLDOWN=8,\nDIRECT_MCP=20k, Stall Breaker)"]
     D --> E["4. Zero-Token Deliverable Preflight\n(zip/xlsx/docx/csv/json/py/ifc/pdf integrity at $0 LLM cost)"]
     E -- "Mechanical defects found" --> F["Targeted Worker Fix ($0 verifier cost) + Re-check"]
     E -- "Clean" --> G{"Turns >= 4 & Time >= 540s?"}
@@ -26,7 +26,10 @@ flowchart TD
 Before Turn 1, executes a single deterministic POSIX container inventory (`PYTHONDONTWRITEBYTECODE=1`) printing installed engineering libraries (`numpy`, `scipy`, `pandas`, `openpyxl`, `pypdf`, `pymupdf`, `ifcopenshell`, `ezdxf`, `shapely`, `sympy`, `matplotlib`, `reportlab`, `PIL`) and extension summaries **first** (so the `2,400`-char cap never truncates them), followed by deduplicated `.`, `/filesystem`, `/app/files`, and `/app/output` trees.
 
 ### 2. Word-Boundary Engineering Discipline Router (`classify_discipline`)
-Hyphen/underscore-normalized weighted regex classification (`structural`, `civil`, `electrical`, `mechanical`, or `general`) achieving **29/29 (100.0%)** exact domain accuracy across all 29 public PLE dev tasks (`0` general fallbacks, `0` mis-routings), injecting concise domain verification checklists.
+Hyphen/underscore-normalized weighted regex classification over standard engineering vocabulary (`structural`, `civil`, `electrical`, `mechanical`, or `general`), injecting concise domain verification checklists.
+
+### 3. On-Demand Multimodal Drawing Inspection (`inspect_image`)
+Provides a built-in read-only `inspect_image(path, question)` tool that reads PNG/JPEG/WEBP drawing sheets (or PIL zoom crops in `/tmp`) and executes a fresh-context multimodal call against the declared model endpoint, returning compact extracted dimensions/schedules to the main conversation without bloating the 100-turn history with raw base64 image payloads.
 
 ### 3. Cache-Stable Context Discipline & Stall Breaker (`serve.py`)
 - **KV-Cache-Preserving Compaction:** `COMPACT_AT_TOKENS=130000`, `COMPACT_COOLDOWN_TURNS=8` (`1.35x` emergency override), tool-schema-aware token estimation, `>2000`-char trim threshold with **head+tail (`250+250`)** preservation so exit codes and computed results survive compaction.
