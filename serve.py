@@ -477,7 +477,7 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
   Returns:
     `messages` itself for other models, or the marked copy for Claude.
   """
-  if not CACHE_MARK:
+  if not CACHE_MARK or not messages:
     return messages
   out = list(messages)
   for i in {0, len(out) - 1}:
@@ -491,8 +491,14 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
               "cache_control": {"type": "ephemeral"},
           }],
       }
-    else:
-      out[i] = {**m, "cache_control": {"type": "ephemeral"}}
+    elif isinstance(content, list) and content and isinstance(content[-1], dict):
+      out[i] = {
+          **m,
+          "content": [
+              *content[:-1],
+              {**content[-1], "cache_control": {"type": "ephemeral"}},
+          ],
+      }
   return out
 
 
@@ -1026,11 +1032,12 @@ class Agent:
       The system-prompt section describing the available MCP tools.
     """
     for spec in self.session.mcp_servers:
-      server = MCPServer(self.session, spec)
       try:
+        server = MCPServer(self.session, spec)
         await server.start()
-      except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
-        await self.session.log(f"MCP server {server.name} unavailable: {exc}")
+      except (taskbridge.TaskError, RuntimeError, ValueError, KeyError) as exc:
+        sname = spec.get("name", "<unnamed>") if isinstance(spec, dict) else "<invalid>"
+        await self.session.log(f"MCP server {sname} unavailable: {exc}")
         continue
       for t in server.tools:
         name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
@@ -1162,7 +1169,7 @@ class Agent:
         await self.record(reply)
         return reply
       except openai.APIStatusError as exc:
-        if exc.status_code == 400 and await self.remedy(str(exc)):
+        if exc.status_code in (400, 413, 422) and await self.remedy(str(exc)):
           continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
@@ -1298,7 +1305,9 @@ class Agent:
     elif stated:
       new = int(next(g for g in stated.groups() if g))
     elif re.search(
-        r"max_?(completion_)?tokens|maxOutputTokens|output tokens", error, re.I
+        r"max_?(?:output_|completion_)?tokens|maxOutputTokens|output tokens",
+        error,
+        re.I,
     ):
       new = self.max_output // 2
     else:
@@ -1429,8 +1438,10 @@ class Agent:
         reply.usage = chunk.usage or reply.usage
         if not chunk.choices:
           continue
-        delta = chunk.choices[0].delta
         reply.finish = chunk.choices[0].finish_reason or reply.finish
+        delta = chunk.choices[0].delta
+        if delta is None:
+          continue
         reply.text += delta.content or ""
         reply.reasoning += (
             getattr(delta, "reasoning_content", None)
@@ -1465,8 +1476,9 @@ class Agent:
       raise StreamBadRequest(said["message"]) from exc
     for n, call in reply.calls.items():
       call["id"] = call["id"] or f"call_{n}_{len(self.messages)}"
-      # some open models leak chat-template tokens into it
-      call["name"] = call["name"].split("<|")[0].strip()
+      # some open models leak chat-template tokens or invalid chars into it
+      raw_name = call["name"].split("<|")[0].strip()
+      call["name"] = re.sub(r"[^A-Za-z0-9_-]", "_", raw_name)[:64] or "_invalid_tool"
     return reply
 
   async def respond(
@@ -1801,7 +1813,7 @@ class Agent:
           "none",
           self.finish_margin,
       )
-    except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
+    except (openai.OpenAIError, StreamCut, asyncio.TimeoutError) as exc:
       self._last_compact_turn = self._turn_count
       await self.session.log(
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
