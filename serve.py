@@ -1720,10 +1720,23 @@ class Agent:
       Confirmation string or an error message if `old_text` is missing or
       ambiguous.
     """
-    text = (await self.session.read_file(self.path(path))).decode("utf-8")
+    raw = await self.session.read_file(self.path(path))
+    if b"\0" in raw[:8192]:
+      return f"error: {path} appears to be a binary file; edit it with python3 in bash"
+    text = raw.decode("utf-8", "replace")
     count = text.count(old_text) if old_text else 0
     if count == 0:
-      return f"error: old_text was not found in {path}"
+      hint = ""
+      anchor = next((ln.strip() for ln in old_text.splitlines() if len(ln.strip()) >= 8), "")
+      if anchor:
+        hits = [
+            f"L{idx}: {ln.strip()[:100]}"
+            for idx, ln in enumerate(text.splitlines(), 1)
+            if anchor in ln
+        ][:3]
+        if hits:
+          hint = "; closest lines: " + " | ".join(hits)
+      return f"error: old_text was not found in {path}{hint}"
     if count > 1 and not replace_all:
       return (
           f"error: old_text occurs {count} times in {path}; add context to make"
