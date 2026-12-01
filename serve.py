@@ -163,9 +163,13 @@ The task also offers its own tools, listed below by server. Call mcp_find to see
 to run it.
 {catalog}"""
 
-SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
-continue without them: what the task requires, what you found in the files, every file you created or changed (with \
-its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
+SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write concise, high-precision engineering handoff notes that let you continue without losing any verified facts:
+1. Governing revisions, addenda, cutoff dates, and code editions (with authoritative file/MCP sources).
+2. Exact verified numbers, formulas, units, datums, coordinate frames, and sign conventions computed so far.
+3. Exact deliverable paths already created or modified (and their verification/preflight status) vs /tmp scratch scripts.
+4. Any external/MCP actions already executed vs still pending.
+5. Remaining unmet requirements and next steps.
+Carry forward all still-active verified numbers, constraints, and paths from any earlier "Your notes on the work so far" block without dropping specifics."""
 
 
 def tool(
@@ -1544,7 +1548,16 @@ class Agent:
         )
       elif kind in ("response.completed", "response.incomplete"):
         done = event.response
-        items = [i.model_dump(exclude_none=True) for i in done.output or []]
+        items = [
+            i
+            for i in (
+                x.model_dump(exclude_none=True) for x in done.output or []
+            )
+            if not (
+                i.get("type") == "function_call"
+                and i.get("status") == "incomplete"
+            )
+        ]
         reply.extra = {"output_items": items}
         reply.text = "".join(
             part.get("text", "")
@@ -1695,63 +1708,127 @@ class Agent:
   async def inspect_image(self, path: str, question: str) -> str:
     """Inspects an image file via a fresh-context multimodal model call."""
     resolved = self.path(path)
-    data = await self.session.read_file(resolved)
+    try:
+      data = await self.session.read_file(resolved)
+    except taskbridge.TaskError as exc:
+      if "10 MB" in str(exc) or "10MB" in str(exc):
+        return (
+            f"error: {path} exceeds the 10 MB read limit; crop or resize it"
+            " into /tmp with PIL in bash before calling inspect_image"
+        )
+      raise
     if not data:
       return f"error: {path} is empty"
-    if len(data) > 8 * 1024 * 1024:
+    if len(data) > 3_500_000:
       return (
-          f"error: {path} is {len(data)} bytes (>8 MiB); crop or resize it"
+          f"error: {path} is {len(data)} bytes (>3.5 MB); crop or resize it"
           " into /tmp with PIL in bash before calling inspect_image"
       )
-    ext = posixpath.splitext(resolved)[1].lower()
-    mime = {
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".webp": "image/webp",
-    }.get(ext)
-    if not mime:
-      return f"error: unsupported image extension {ext!r} (use png/jpg/webp)"
-    b64 = base64.b64encode(data).decode("ascii")
-    msgs = [
-        {
-            "role": "system",
-            "content": (
-                "You are a precision engineering drawing reader. Extract exact"
-                " numbers, coordinates, units, labels, and schedule entries"
-                " verbatim from the image. If any text is too small to read"
-                " with certainty, state which region needs a higher-res crop."
-            ),
-        },
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": question},
-                {
-                    "type": "image_url",
-                    "image_url": {"url": f"data:{mime};base64,{b64}"},
-                },
-            ],
-        },
-    ]
-    try:
-      resp = await asyncio.wait_for(
-          client.chat.completions.create(
-              model=MODEL,
-              messages=msgs,
-              **{self.token_limit: min(self.max_output, 2048)},
-          ),
-          timeout=90,
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+      mime = "image/png"
+    elif data.startswith(b"\xff\xd8\xff"):
+      mime = "image/jpeg"
+    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+      mime = "image/webp"
+    else:
+      return (
+          f"error: {path} does not have valid PNG/JPEG/WEBP magic bytes;"
+          " convert or render it to PNG in /tmp before calling inspect_image"
       )
-    except (openai.OpenAIError, asyncio.TimeoutError) as exc:
-      return f"error: inspect_image call failed ({str(exc)[:200]})"
-    if getattr(resp, "usage", None):
-      r = Reply()
-      r.usage = resp.usage
-      await self.report(r)
-    choice = resp.choices[0] if getattr(resp, "choices", None) else None
-    text = visible((choice.message.content or "") if choice else "")
-    return text or "(no visual output returned)"
+    b64 = base64.b64encode(data).decode("ascii")
+    data_url = f"data:{mime};base64,{b64}"
+    sys_msg = (
+        "You are a precision engineering drawing reader. Extract exact"
+        " numbers, coordinates, units, labels, and schedule entries"
+        " verbatim from the image. If any text is too small to read"
+        " with certainty, state which region needs a higher-res crop."
+    )
+    waits = RETRY_WAITS[:3]
+    last_err = ""
+    for attempt in range(len(waits) + 1):
+      left = self.session.time_left()
+      if left is not None and left <= self.finish_margin + 5:
+        return "error: not enough time remaining for inspect_image"
+      call_timeout = (
+          90 if left is None else min(90, max(5, int(left - self.finish_margin)))
+      )
+      out_cap = min(self.max_output, 4096)
+      try:
+        if self.responses:
+          resp = await asyncio.wait_for(
+              client.responses.create(
+                  model=MODEL,
+                  input=[
+                      {"role": "system", "content": sys_msg},
+                      {
+                          "role": "user",
+                          "content": [
+                              {"type": "input_text", "text": question},
+                              {"type": "input_image", "image_url": data_url},
+                          ],
+                      },
+                  ],
+                  store=False,
+                  max_output_tokens=out_cap,
+              ),
+              timeout=call_timeout,
+          )
+          if getattr(resp, "usage", None):
+            r = Reply()
+            r.usage = chat_usage(resp.usage)
+            await self.report(r)
+          text = visible(getattr(resp, "output_text", "") or "")
+          return text or "(no visual output returned)"
+        resp = await asyncio.wait_for(
+            client.chat.completions.create(
+                model=MODEL,
+                messages=[
+                    {"role": "system", "content": sys_msg},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": question},
+                            {"type": "image_url", "image_url": {"url": data_url}},
+                        ],
+                    },
+                ],
+                **{self.token_limit: out_cap},
+            ),
+            timeout=call_timeout,
+        )
+        if getattr(resp, "usage", None):
+          r = Reply()
+          r.usage = resp.usage
+          await self.report(r)
+        choice = resp.choices[0] if getattr(resp, "choices", None) else None
+        raw_c = choice.message.content if choice and choice.message else ""
+        if isinstance(raw_c, list):
+          raw_c = "".join(
+              p.get("text", "") for p in raw_c if isinstance(p, dict)
+          )
+        text = visible(raw_c or "")
+        if text:
+          return text
+        fin = getattr(choice, "finish_reason", None) if choice else None
+        return f"(no visual output returned; finish_reason={fin})"
+      except openai.APIStatusError as exc:
+        last_err = str(exc)[:200]
+        if exc.status_code in (400, 422) and (
+            self.use_responses(str(exc)) or self.use_max_tokens(str(exc))
+        ):
+          continue
+        if exc.status_code in (408, 409, 429) or exc.status_code >= 500:
+          if attempt < len(waits):
+            await asyncio.sleep(waits[attempt])
+            continue
+        return f"error: inspect_image call failed ({last_err})"
+      except (openai.OpenAIError, asyncio.TimeoutError) as exc:
+        last_err = str(exc)[:200]
+        if attempt < len(waits):
+          await asyncio.sleep(waits[attempt])
+          continue
+        return f"error: inspect_image call failed ({last_err})"
+    return f"error: inspect_image call failed ({last_err})"
 
   async def read_file(self, path: str) -> str:
     """Reads a UTF-8 text file from `path` in the task container.
@@ -1881,6 +1958,7 @@ class Agent:
         else results[:-KEEP_RECENT_RESULTS]
     )
     min_cut_chars = 600 if force else 2000
+    cut_tokens = 0
     for n, m in eligible:
       if force and self.context_window and size <= self.compact_at():
         break
@@ -1889,7 +1967,9 @@ class Agent:
           and len(m["content"]) > min_cut_chars
           and id(m) not in unread
       ):
-        size -= (len(m["content"]) - 560) // 4
+        saved_tok = max(0, (len(m["content"]) - 560) // 4)
+        size -= saved_tok
+        cut_tokens += saved_tok
         m["content"] = (
             m["content"][:250]
             + "\n[... removed to save context; run the tool again if needed"
@@ -1900,7 +1980,10 @@ class Agent:
     if cuts:
       self._last_compact_turn = self._turn_count
       await self.session.log(f"context: cut {len(cuts)} old tool results")
-      self.prompt_tokens = self.estimate_prompt_tokens()
+      est = self.estimate_prompt_tokens()
+      self.prompt_tokens = (
+          max(est, self.prompt_tokens - cut_tokens) if force else est
+      )
       if self.prompt_tokens <= self.compact_at():
         return True
     cut = len(self.messages) - 6
@@ -1963,22 +2046,19 @@ class Agent:
     Returns:
       `True` if at least one unread tool result was shortened, else `False`.
     """
-    unread = [
-        m
-        for m in self.unread()
-        if isinstance(m.get("content"), str)
-        and len(m["content"]) > 2 * UNREAD_KEEP
+    all_unread = [
+        m for m in self.unread() if isinstance(m.get("content"), str)
     ]
-    if not unread:
-      batch = [
-          m
-          for m in self.unread()
-          if isinstance(m.get("content"), str) and len(m["content"]) > 400
-      ]
-      if not batch or sum(len(m["content"]) for m in batch) <= 4000:
+    unread = [m for m in all_unread if len(m["content"]) > 2 * UNREAD_KEEP]
+    if not unread or (
+        len(unread) < len(all_unread)
+        and sum(len(m["content"]) for m in all_unread) > 4000
+    ):
+      batch = [m for m in all_unread if len(m["content"]) > 120]
+      if not batch or sum(len(m["content"]) for m in all_unread) <= 2000:
         return False
       for m in batch:
-        m["content"] = clip(m["content"], max(300, len(m["content"]) // 2))
+        m["content"] = clip(m["content"], max(100, len(m["content"]) // 2))
       self.prompt_tokens = self.estimate_prompt_tokens()
       return True
     share = None
