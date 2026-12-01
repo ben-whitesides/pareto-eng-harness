@@ -64,7 +64,7 @@ CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
 TOOL_RESULT_CHARS = int(os.environ.get("TOOL_RESULT_CHARS", "12000"))
 # MCP tools are offered as functions up to this many characters of JSON in all
-DIRECT_MCP_CHARS = 40_000
+DIRECT_MCP_CHARS = int(os.environ.get("DIRECT_MCP_CHARS", "20000"))
 # functions one request may offer (OpenAI's limit), the built-in four included
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = int(os.environ.get("KEEP_RECENT_RESULTS", "6"))
