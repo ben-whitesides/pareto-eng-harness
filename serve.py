@@ -1554,7 +1554,10 @@ class Agent:
             if part.get("type") == "output_text"
         )
         for item in items:
-          if item.get("type") == "function_call":
+          if (
+              item.get("type") == "function_call"
+              and item.get("status") != "incomplete"
+          ):
             reply.calls[len(reply.calls)] = {
                 "id": item.get("call_id") or "",
                 "name": item.get("name") or "",
@@ -1960,9 +1963,24 @@ class Agent:
     Returns:
       `True` if at least one unread tool result was shortened, else `False`.
     """
-    unread = [m for m in self.unread() if len(m["content"]) > 2 * UNREAD_KEEP]
+    unread = [
+        m
+        for m in self.unread()
+        if isinstance(m.get("content"), str)
+        and len(m["content"]) > 2 * UNREAD_KEEP
+    ]
     if not unread:
-      return False
+      batch = [
+          m
+          for m in self.unread()
+          if isinstance(m.get("content"), str) and len(m["content"]) > 400
+      ]
+      if not batch or sum(len(m["content"]) for m in batch) <= 4000:
+        return False
+      for m in batch:
+        m["content"] = clip(m["content"], max(300, len(m["content"]) // 2))
+      self.prompt_tokens = self.estimate_prompt_tokens()
+      return True
     share = None
     if self.context_window:
       rest = (
