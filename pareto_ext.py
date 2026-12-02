@@ -152,7 +152,19 @@ def check_docx_bytes(label, data):
     except Exception as exc:
         defects.append(f"{label}: corrupt docx document ({exc})")
 
-roots = [pathlib.Path("output"), pathlib.Path("submission")]
+SKIP_DIR_NAMES = {".git", "__pycache__", "library", "project", "node_modules", ".venv", "venv"}
+roots = []
+for cur_root, dirnames, _ in os.walk("."):
+    rel_parts = pathlib.Path(cur_root).parts
+    depth = 0 if cur_root == "." else len(rel_parts)
+    dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".") and d not in SKIP_DIR_NAMES]
+    for d in list(dirnames):
+        if d.lower() in ("output", "submission"):
+            roots.append(pathlib.Path(cur_root) / d)
+            dirnames.remove(d)
+    if depth >= 2:
+        dirnames[:] = []
+
 seen_files = []
 for r in roots:
     if r.is_dir():
@@ -434,19 +446,20 @@ PARETO ENGINEERING PROTOCOL (follow strictly to maximize accuracy and minimize w
 3. First plan EVERY required deliverable (exact file path, format, units, and constraints) mentally — NEVER write unrequested scratch files into the workspace (use /tmp for any temporary scripts/files).
 4. Write a complete, valid first version of every requested deliverable early, then verify and refine it in place so a timeout never scores 0. For spreadsheets, ensure every formula cell has a cached numeric value and zero formula errors.
 5. Compute ALL numbers, tables, unit conversions, and 3D geometry checks in Python scripts — NEVER do multi-step arithmetic in prose. For PNG/JPG drawing sheets or diagrams, call `inspect_image(path, question)` (cropping dense schedules/callouts to `/tmp/crop.png` with PIL first when fine text is small) instead of guessing from filenames.
-6. Batch independent shell inspections into single bash commands; write large outputs to /tmp and inspect only relevant slices.
-7. Before finishing, verify every deliverable exists at the exact requested path, parses cleanly, and satisfies every requirement. In your final message, concisely summarize all requested engineering conclusions, numbers with units, dispositions, and deliverable/MCP actions completed.
+6. Feasibility-first margin rule: when optimizing against hard engineering limits (capacity/D/C, deflection/drift, spacing/clearance, thermal/voltage/pressure limits, factor of safety, or budget caps), NEVER cut right to 0.98-0.99 of a hard limit. Target a safe margin (<= 0.92-0.94 D/C or 5-8% headroom below every hard limit) across EVERY load case, direction, sign/eccentricity, and operating scenario so minor discretization or modeling differences never flip feasibility from pass to fail.
+7. Batch independent shell inspections into single bash commands; write large outputs to /tmp and inspect only relevant slices.
+8. Before finishing, independently re-verify every governing input parameter, unit, load factor, geometry/exclusion, spacing rule, and required deliverable against the primary source documents (not just self-consistency of your own solver), confirm every deliverable parses cleanly at the exact requested path, and concisely summarize all requested engineering conclusions, numbers with units, dispositions, and deliverable/MCP actions completed.
 """
 
 VERIFIER_SYSTEM = """You are an independent, adversarial senior engineering reviewer checking another engineer's deliverables in a Linux container with no internet access (workdir: {workdir}).
 {mcp}
 RULES:
 - Do NOT create, edit, or modify ANY files inside {workdir}. Always run Python with `PYTHONDONTWRITEBYTECODE=1` via `python3 - <<'EOF'` or temporary scripts in `/tmp` (never run a script that writes into {workdir}).
-- Open EVERY deliverable requested by the task prompt (under `output/`, `submission/`, or workspace root).
+- Open EVERY deliverable requested by the task prompt (under `output/`, `submission/`, nested `<task>/output/`, or workspace root).
   * If a `.zip` archive is requested, inspect its exact member list with `zipfile.ZipFile` to confirm zero missing files, zero accidental extra parent-folder prefixes, non-empty sizes, and clean parsing of every inner file with zero NaN/TODO/placeholders.
   * If a `.py` generator is requested, check syntax via `ast.parse` and verify its generated output/IFC meets schema (`ifcopenshell.validate` with `express_rules=True`) and clash/code constraints using `/tmp` only.
   * If a `.ifc` file is requested, open it with `ifcopenshell`, verify non-zero entities, `express_rules=True` validity, and key spatial/setback/clearance constraints.
-- Verify: (1) exact file path and format, (2) every single requirement/sub-question in the prompt is answered (including required MCP actions if applicable), (3) key quantitative values recomputed independently in Python (check units, formulas, and boundary conditions), (4) any generated IFC/JSON/CSV/XLSX/PDF/DOCX parses cleanly with zero corruption or clashes.
+- Verify: (1) exact file path and format, (2) every single requirement/sub-question in the prompt is answered (including required MCP actions if applicable), (3) key quantitative values AND governing input assumptions (units, load factors, geometry/exclusions, spacing rules, code clauses) recomputed independently against the primary source documents — do NOT merely trust the worker's solver script, (4) hard-constraint safety margins: flag any governing utilization > 0.95 (e.g. D/C > 0.95, deflection/drift > 95% of cap, spacing right at/above cap) or any unverified load case/direction/scenario where small modeling differences could flip feasibility to fail, (5) any generated IFC/JSON/CSV/XLSX/PDF/DOCX parses cleanly with zero corruption or clashes.
 - Be fast and surgical (finish within a few turns).
 - If EVERY requirement holds with zero material defects, reply with the single word PASS and nothing else.
 - Otherwise, reply with a concise numbered list of concrete, actionable defects (exact file path, what is wrong, and the exact evidence/recomputed value needed to fix it).
