@@ -62,6 +62,37 @@ print('available:', ', '.join(avail))
 " 2>/dev/null || true
 echo "=== EXTENSION SUMMARY ==="
 find . -maxdepth 4 -type f ! -path '*/.*' 2>/dev/null | awk -F/ '{f=$NF; if (index(f,".")) {sub(/.*\./,"",f); print f}}' | sort | uniq -c | sort -rn | head -n 15
+echo "=== SCHEMA PEEK (XLSX sheets & CSV headers) ==="
+PYTHONDONTWRITEBYTECODE=1 python3 -c "
+import csv, pathlib, xml.etree.ElementTree as ET, zipfile
+hits = []
+for p in sorted(pathlib.Path('.').rglob('*')):
+    if len(hits) >= 10:
+        break
+    if not p.is_file() or any(part.startswith('.') or part in ('__pycache__', 'output', 'submission') for part in p.parts) or len(p.parts) > 5:
+        continue
+    ext = p.suffix.lower()
+    if ext == '.xlsx' and p.stat().st_size < 10_000_000:
+        try:
+            with zipfile.ZipFile(p, 'r') as zf:
+                if 'xl/workbook.xml' in zf.namelist():
+                    root = ET.fromstring(zf.read('xl/workbook.xml'))
+                    sh = [el.attrib.get('name', '') for el in root.iter() if el.tag.endswith('}sheet') or el.tag == 'sheet']
+                    if sh:
+                        hits.append(f'{p}: sheets={sh[:8]}')
+        except Exception:
+            pass
+    elif ext == '.csv' and p.stat().st_size < 5_000_000:
+        try:
+            with p.open('r', encoding='utf-8', errors='replace', newline='') as f:
+                hdr = next(csv.reader(f), [])
+            if hdr:
+                hits.append(f'{p}: cols={hdr[:10]}')
+        except Exception:
+            pass
+for h in hits:
+    print(h[:140])
+" 2>/dev/null || true
 echo "=== WORKDIR FILE TREE (top 60) ==="
 find . -maxdepth 4 ! -path '*/.*' 2>/dev/null | sort | head -n 60
 PWD_CUR="$(pwd)"
@@ -441,7 +472,7 @@ async def preflight_deliverables(session: taskbridge.Session) -> list[str]:
 
 WORKER_ADDENDUM = """
 PARETO ENGINEERING PROTOCOL (follow strictly to maximize accuracy and minimize wasted tokens):
-1. Start from the automatic Workspace Recon below — do NOT waste turns re-listing the same directories.
+1. Start from the automatic Workspace Recon below — do NOT waste turns re-listing the same directories. Always verify exact file paths, Excel sheet names (`wb.sheetnames`), and CSV/JSON keys from the Schema Peek or a quick inspection before writing parsing code — never guess sheet or column names.
 2. Check dates, revision letters, addenda, and any connected MCP servers (email, issue trackers, wikis, file servers, databases, CAD) EARLY to identify the governing/latest revision and any cutoff date before locking calculations — never use superseded numbers.
 3. First plan EVERY required deliverable (exact file path, format, units, and constraints) mentally — NEVER write unrequested scratch files into the workspace (use /tmp for any temporary scripts/files).
 4. Write a complete, valid first version of every requested deliverable early, then verify and refine it in place so a timeout never scores 0. For spreadsheets, ensure every formula cell has a cached numeric value and zero formula errors.
