@@ -1839,6 +1839,14 @@ class Agent:
     Returns:
       Decoded file contents, or a notice if the file is binary or empty.
     """
+    ext = posixpath.splitext(path)[1].lower()
+    if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"):
+      return (
+          f"{path} is a binary image file ({ext}); call"
+          f" inspect_image(path={path!r}, question='...') to inspect it"
+          " visually (crop dense schedules/callouts to /tmp/crop.png with PIL"
+          " first if fine text is small)."
+      )
     data = await self.session.read_file(self.path(path))
     if b"\0" in data[:8192]:
       return (
