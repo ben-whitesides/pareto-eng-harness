@@ -169,6 +169,7 @@ SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will 
 3. Exact deliverable paths already created or modified (and their verification/preflight status) vs /tmp scratch scripts.
 4. Any external/MCP actions already executed vs still pending.
 5. Remaining unmet requirements and next steps.
+6. Compact spec index: list exact workspace/spec file paths already read with their governing thresholds, tables, or clauses so you do not re-read the same spec files after compaction.
 Carry forward all still-active verified numbers, constraints, and paths from any earlier "Your notes on the work so far" block without dropping specifics."""
 
 
